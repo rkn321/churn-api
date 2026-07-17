@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Lint & test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pip install -e .
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Train model (smoke test of the pipeline)
+        run: python -m churn_api.train
+
+      - name: Run tests
+        run: pytest
+
+  docker:
+    name: Build Docker image
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t churn-api:ci .
+
+      - name: Smoke-test the container
+        run: |
+          docker run -d --name churn -p 8000:8000 churn-api:ci
+          # Wait for the service to come up, then hit health + a prediction.
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8000/health; then break; fi
+            sleep 2
+          done
+          curl -sf http://localhost:8000/health | grep -q '"status":"ok"'
+          curl -sf -X POST http://localhost:8000/predict \
+            -H 'Content-Type: application/json' \
+            -d '{"tenure_months":3,"monthly_charges":95,"total_charges":285,"num_support_tickets":4,"age":29,"contract_type":"month-to-month","payment_method":"electronic_check","internet_service":"fiber"}' \
+            | grep -q '"churn_probability"'
+          docker rm -f churn
